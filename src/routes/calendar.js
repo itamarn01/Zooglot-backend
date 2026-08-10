@@ -7,11 +7,36 @@ const { requireAuth } = require('../middleware/auth');
 
 const router = express.Router();
 
+// Where to send the browser once Google is done with it.
+//
+// A relative redirect lands back on THIS server — which serves an API and no
+// pages, so the user finished the consent screen and got "Cannot GET /". The
+// app lives on its own origin (Vercel), and the callback has to name it.
+//
+// The most reliable name is the one the browser gave us when it STARTED the
+// flow: /connect is called from the app itself, so its Origin header is the
+// page to come back to. FRONTEND_URL wins when it is set, but the flow no
+// longer depends on an environment variable being right.
+const safeOrigin = (o) => (/^https?:\/\/[^/\s]+$/.test(o || '') ? o : null);
+
+function appBase(origin) {
+  if (process.env.FRONTEND_URL) return String(process.env.FRONTEND_URL).trim().replace(/\/+$/, '');
+  return safeOrigin(origin) || config.frontendUrl.replace(/\/+$/, '');
+}
+
+const backToApp = (origin, params) => `${appBase(origin)}/#tab=settings&${params}`;
+
 // public OAuth callback (Google redirects the browser here)
 router.get('/oauth/callback', async (req, res) => {
+  // read outside the try: a failure still has to land somewhere useful, and
+  // that means knowing which app started this
+  let origin = null;
+  try { origin = jwt.decode(req.query.state)?.origin || null; } catch { /* unsigned read */ }
   try {
     const { code, state } = req.query;
-    const payload = jwt.verify(state, config.jwtSecret); // state carries the user id
+    // state carries the user id and the page that started the flow
+    const payload = jwt.verify(state, config.jwtSecret);
+    origin = payload.origin || origin;
     const tokens = await google.exchangeCode(code);
     if (!tokens.refresh_token) throw new Error('לא התקבל refresh token — נסה שוב עם prompt=consent');
 
@@ -32,9 +57,9 @@ router.get('/oauth/callback', async (req, res) => {
         google_email: googleEmail, calendar_id: 'primary',
       });
     }
-    res.redirect('/#tab=settings&calendar=connected');
+    res.redirect(backToApp(origin, 'calendar=connected'));
   } catch (e) {
-    res.redirect(`/#tab=settings&calendar=error&msg=${encodeURIComponent(e.message)}`);
+    res.redirect(backToApp(origin, `calendar=error&msg=${encodeURIComponent(e.message)}`));
   }
 });
 
@@ -85,7 +110,10 @@ router.get('/connect', (req, res) => {
   if (!config.google.enabled) {
     return res.status(400).json({ error: 'Google OAuth לא מוגדר — הזן GOOGLE_CLIENT_ID/SECRET ב-.env' });
   }
-  const state = jwt.sign({ sub: req.user.id }, config.jwtSecret, { expiresIn: '15m' });
+  // carry the calling page along, so the callback knows where to come back to
+  const origin = safeOrigin(req.headers.origin)
+    || safeOrigin((req.headers.referer || '').match(/^https?:\/\/[^/]+/)?.[0]);
+  const state = jwt.sign({ sub: req.user.id, origin }, config.jwtSecret, { expiresIn: '15m' });
   res.json({ url: google.authUrl(state) });
 });
 
