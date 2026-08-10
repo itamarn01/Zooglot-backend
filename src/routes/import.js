@@ -117,15 +117,35 @@ function autoMap(columns, targets) {
 }
 
 // ---- value coercion helpers ----
+const ymd = (y, m, d) => `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+
+// A date in a spreadsheet is a CALENDAR DAY — "6 June 2026" — not an instant.
+// Sending it through toISOString() reinterprets it as one, and every wedding in
+// the file moved a day earlier: SheetJS hands the cell over as a Date at local
+// midnight, and local midnight in Israel is 21:00 the previous day in UTC.
+// 1 January became 31 December of the year before.
+//
+// So read the calendar fields directly and never convert. Which set to read
+// depends on how the Date was built, and there is a reliable tell: a date
+// parsed from an ISO string sits at exactly 00:00 UTC, while one built in local
+// time (SheetJS, `new Date('6/6/2026')`) does not.
+function dayOf(d) {
+  const utcMidnight = d.getUTCHours() === 0 && d.getUTCMinutes() === 0
+    && d.getUTCSeconds() === 0 && d.getUTCMilliseconds() === 0;
+  return utcMidnight
+    ? ymd(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate())
+    : ymd(d.getFullYear(), d.getMonth() + 1, d.getDate());
+}
+
 function toDateStr(v) {
   if (v == null || v === '') return null;
-  if (v instanceof Date && !isNaN(v)) return v.toISOString().slice(0, 10);
+  if (v instanceof Date && !isNaN(v)) return dayOf(v);
   const s = String(v).trim();
-  // already ISO-ish
+  // already ISO-ish — take the digits as written; they are already a day
   const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
   if (iso) return `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
   const d = new Date(s);
-  return isNaN(d) ? null : d.toISOString().slice(0, 10);
+  return isNaN(d) ? null : dayOf(d);
 }
 function toPhone(v) {
   if (v == null || v === '') return null;
@@ -203,9 +223,18 @@ router.post('/parse', upload.single('file'), (req, res) => {
     if (seen[h]) { seen[h]++; return `${h} (${seen[h]})`; }
     seen[h] = 1; return h;
   });
+  // Flatten date cells to yyyy-mm-dd HERE, before anything else sees them.
+  // These rows go to the browser and come back, and JSON has no date type — a
+  // Date is serialised as a UTC instant, so a day sent from a UTC+3 machine
+  // arrives as the previous evening and every later reader gets it wrong. A day
+  // stays a day if it travels as one.
+  const cell = (v) => {
+    if (v === undefined) return '';
+    return v instanceof Date && !isNaN(v) ? dayOf(v) : v;
+  };
   const rows = matrix.slice(1).map(r => {
     const o = {};
-    columns.forEach((c, i) => { o[c] = r[i] === undefined ? '' : r[i]; });
+    columns.forEach((c, i) => { o[c] = cell(r[i]); });
     return o;
   }).filter(o => Object.values(o).some(v => v !== '' && v != null));
 
@@ -412,3 +441,7 @@ router.post('/updates', async (req, res) => {
 });
 
 module.exports = router;
+// exported for the date-handling tests: a spreadsheet date surviving as the
+// same calendar day is not something to verify by importing and eyeballing
+module.exports.__toDateStr = toDateStr;
+module.exports.__dayOf = dayOf;
