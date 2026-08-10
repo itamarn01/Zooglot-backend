@@ -14,7 +14,10 @@ function authUrl(state) {
     response_type: 'code',
     access_type: 'offline',
     prompt: 'consent',
-    scope: 'https://www.googleapis.com/auth/calendar.events openid email',
+    // `calendar`, not `calendar.events`: the app creates and owns two calendars
+    // of its own (see CALENDARS), and events-only cannot list or create one —
+    // it answers calendarList and calendars.insert with 403 insufficient scope.
+    scope: 'https://www.googleapis.com/auth/calendar openid email',
     state,
   });
   return `https://accounts.google.com/o/oauth2/v2/auth?${p}`;
@@ -51,10 +54,25 @@ async function accessToken(refreshToken) {
   return (await rsp.json()).access_token;
 }
 
-// Google's event palette, by id. Grey for a date that is only being held, green
-// once it is actually booked — so a glance at the month says how much of it is
-// real. Nothing else in the event carries that; a colour does it without being
-// read.
+// TWO calendars, not one board with two colours.
+//
+// A single calendar can only be shown or hidden as a whole. Held dates and
+// booked ones are read for different reasons — one is "can we take this?", the
+// other "what are we playing?" — and the band wants to hand them out
+// separately: everyone sees both, and each person decides who else gets which.
+// That is a property of a calendar, not of an event, so each pipeline gets its
+// own calendar that the app creates and owns.
+//
+// Looked up by name rather than stored: no schema change, and deleting one in
+// Google simply causes it to be re-created rather than breaking the sync.
+const CALENDARS = {
+  open: 'KOLOT · לידים',
+  win: 'KOLOT · סגורים (WON)',
+};
+
+// Google's event palette, by id. The colours stay: inside a merged view — the
+// week, the phone's "all calendars" list — they are what still tells a held
+// date from a booked one.
 const COLOR = { open: '8', win: '10' };   // 8 = Graphite, 10 = Basil
 
 // Which leads belong on the calendar at all. A lost lead's date is not a date
@@ -79,6 +97,57 @@ function leadToEvent(lead) {
   };
 }
 
+// Find the app's calendar by name, creating it the first time. Cached per
+// connection: this runs on every lead write and the answer never changes.
+const calCache = new Map();
+
+async function ensureCalendar(link, token, summary) {
+  const key = `${link.id}:${summary}`;
+  if (calCache.has(key)) return calCache.get(key);
+
+  const list = await fetch(`${CAL}/users/me/calendarList?minAccessRole=owner&maxResults=250`,
+    { headers: { Authorization: `Bearer ${token}` } });
+  if (!list.ok) {
+    const err = new Error(`calendar list failed: ${await list.text()}`);
+    err.scope = list.status === 403;   // the old events-only consent
+    throw err;
+  }
+  const items = (await list.json()).items || [];
+  let id = items.find(c => (c.summaryOverride || c.summary) === summary)?.id;
+
+  if (!id) {
+    const made = await fetch(`${CAL}/calendars`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ summary, timeZone: 'Asia/Jerusalem' }),
+    });
+    if (!made.ok) {
+      const err = new Error(`calendar create failed: ${await made.text()}`);
+      err.scope = made.status === 403;
+      throw err;
+    }
+    id = (await made.json()).id;
+    console.log(`[calendar] created "${summary}" (${id})`);
+  }
+  calCache.set(key, id);
+  return id;
+}
+
+// Which of the two this lead belongs on. Falls back to the connection's own
+// calendar if the account has not re-consented to the wider scope yet — an
+// upgrade must not stop the sync that was already working.
+async function calendarFor(link, token, lead) {
+  const name = CALENDARS[lead.sale_status];
+  if (!name) return link.calendar_id || 'primary';
+  try {
+    return await ensureCalendar(link, token, name);
+  } catch (e) {
+    if (!e.scope) throw e;
+    console.warn('[calendar] falling back to the primary calendar — reconnect for the wider scope');
+    return link.calendar_id || 'primary';
+  }
+}
+
 // push a single lead to the connected calendar of `userId`
 async function pushLead(userId, lead) {
   if (!config.google.enabled) return { mock: true, note: 'Google OAuth not configured' };
@@ -87,21 +156,31 @@ async function pushLead(userId, lead) {
   if (!lead.event_date) throw new Error('Lead has no event_date to sync');
 
   const token = await accessToken(link.google_refresh_token);
-  // scoped to THIS calendar: each connected team member gets their own event
-  // row for the same lead, and patching one must not target another's id
-  const existing = (await db.list('calendar_events', {
-    filters: { lead_id: lead.id, calendar_id: link.calendar_id },
-  }))[0];
+  const calendarId = await calendarFor(link, token, lead);
+
+  // Any event this connection already holds for the lead — on either calendar.
+  const mine = new Set([calendarId, link.calendar_id || 'primary',
+    ...[...calCache.entries()].filter(([k]) => k.startsWith(`${link.id}:`)).map(([, v]) => v)]);
+  const rows = await db.list('calendar_events', { filters: { lead_id: lead.id } });
+  let existing = rows.find(r => r.calendar_id === calendarId);
+
+  // Won: it has to LEAVE the leads calendar, not appear on both. Take the old
+  // one down first, so a failure halfway leaves one event rather than two.
+  for (const stale of rows.filter(r => r.calendar_id !== calendarId && mine.has(r.calendar_id))) {
+    try { await dropEvent(stale, token); }
+    catch (e) { console.warn(`[calendar] could not move ${stale.google_event_id}: ${e.message}`); }
+  }
+
   const body = JSON.stringify(leadToEvent(lead));
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
 
   let rsp;
   if (existing) {
-    rsp = await fetch(`${CAL}/calendars/${encodeURIComponent(link.calendar_id)}/events/${existing.google_event_id}`, {
+    rsp = await fetch(`${CAL}/calendars/${encodeURIComponent(calendarId)}/events/${existing.google_event_id}`, {
       method: 'PATCH', headers, body,
     });
   } else {
-    rsp = await fetch(`${CAL}/calendars/${encodeURIComponent(link.calendar_id)}/events`, {
+    rsp = await fetch(`${CAL}/calendars/${encodeURIComponent(calendarId)}/events`, {
       method: 'POST', headers, body,
     });
   }
@@ -118,57 +197,27 @@ async function pushLead(userId, lead) {
   } else {
     await db.insert('calendar_events', {
       lead_id: lead.id, google_event_id: ev.id,
-      calendar_id: link.calendar_id, last_synced_at: new Date().toISOString(),
+      calendar_id: calendarId, last_synced_at: new Date().toISOString(),
     });
   }
   return ev;
 }
 
-// Calendars this connection may write to. `reader` calendars are filtered out:
-// offering one only produces a permission error at the first event.
-async function listCalendars(userId) {
+// The two calendars this connection owns, for the settings screen: their ids
+// are what gets pasted into Google's "share with specific people".
+async function appCalendars(userId) {
   const link = await db.getBy('calendar_links', 'user_id', userId);
   if (!link) throw new Error('היומן אינו מחובר');
   const token = await accessToken(link.google_refresh_token);
-  const rsp = await fetch(`${CAL}/users/me/calendarList?minAccessRole=writer&maxResults=250`,
-    { headers: { Authorization: `Bearer ${token}` } });
-  if (!rsp.ok) throw new Error(`calendar list failed: ${await rsp.text()}`);
-  const data = await rsp.json();
-  return (data.items || []).map(c => ({
-    id: c.id,
-    summary: c.summaryOverride || c.summary,
-    primary: !!c.primary,
-    access: c.accessRole,
-    selected: c.id === link.calendar_id,
-  }));
-}
-
-// Point this connection at a different calendar, taking the events with it.
-// Left behind, the old calendar keeps showing dates the band no longer has
-// there — and the CRM would stop being able to update them.
-async function setCalendar(userId, calendarId) {
-  const link = await db.getBy('calendar_links', 'user_id', userId);
-  if (!link) throw new Error('היומן אינו מחובר');
-  if (link.calendar_id === calendarId) return { calendar_id: calendarId, moved: 0 };
-
-  const token = await accessToken(link.google_refresh_token);
-  const stale = await db.list('calendar_events', { filters: { calendar_id: link.calendar_id } });
-  for (const m of stale) {
-    try { await dropEvent(m, token); }
-    catch (e) { console.warn(`[calendar] could not clear ${m.google_event_id}: ${e.message}`); }
+  const out = [];
+  for (const [status, summary] of Object.entries(CALENDARS)) {
+    try {
+      out.push({ status, summary, id: await ensureCalendar(link, token, summary) });
+    } catch (e) {
+      out.push({ status, summary, id: null, error: e.scope ? 'scope' : e.message });
+    }
   }
-  await db.update('calendar_links', link.id, { calendar_id: calendarId });
-
-  // re-create them on the new calendar, so the switch is complete rather than
-  // something the user has to remember to follow with a manual sync
-  const leads = await db.list('leads', { filters: { sale_status: ['open', 'win'] } });
-  let moved = 0;
-  for (const lead of leads) {
-    if (!lead.event_date) continue;
-    try { await pushLead(userId, lead); moved++; }
-    catch (e) { console.warn(`[calendar] move failed for lead ${lead.id}: ${e.message}`); }
-  }
-  return { calendar_id: calendarId, moved };
+  return out;
 }
 
 // Remove a lead's event from one calendar (and forget the mapping).
@@ -200,12 +249,12 @@ async function syncLead(lead) {
   for (const link of links) {
     try {
       if (keep) { await pushLead(link.user_id, lead); pushed++; continue; }
-      const mapping = (await db.list('calendar_events', {
-        filters: { lead_id: lead.id, calendar_id: link.calendar_id },
-      }))[0];
-      if (!mapping) continue;
-      await dropEvent(mapping, await accessToken(link.google_refresh_token));
-      removed++;
+      // it no longer belongs on ANY of them — the event may be sitting on the
+      // leads calendar, the won one, or the account's own from before the split
+      const mappings = await db.list('calendar_events', { filters: { lead_id: lead.id } });
+      if (!mappings.length) continue;
+      const token = await accessToken(link.google_refresh_token);
+      for (const m of mappings) { await dropEvent(m, token); removed++; }
     } catch (e) {
       // one team member's expired token must not stop the others
       console.warn(`[calendar] sync failed for user ${link.user_id}: ${e.message}`);
@@ -270,5 +319,5 @@ async function pull(userId) {
 
 module.exports = {
   authUrl, exchangeCode, pushLead, pull, syncLead, removeLead, belongsOnCalendar,
-  listCalendars, setCalendar,
+  appCalendars, CALENDARS,
 };
