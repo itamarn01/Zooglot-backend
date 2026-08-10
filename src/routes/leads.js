@@ -2,7 +2,9 @@ const express = require('express');
 const db = require('../db');
 const { todayISO } = require('../lib/dates');
 const whatsapp = require('../services/whatsapp');
+const google = require('../services/google');
 const { broadcast } = require('../lib/events');
+const { phoneVariants } = require('../lib/phone');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
 
 const router = express.Router();
@@ -93,6 +95,7 @@ router.post('/', async (req, res) => {
   });
   res.status(201).json({ lead });
   notify(req, 'created', { lead });
+  syncCalendar(lead);
 });
 
 // ---- inline update (autosave) ----
@@ -120,9 +123,14 @@ router.patch('/:id', async (req, res) => {
   res.json({ lead });
   // after the response: a slow or broken listener must never delay the save
   notify(req, 'updated', { lead });
+  if (touchesCalendar(patch)) syncCalendar(lead);
 });
 
 router.delete('/:id', async (req, res) => {
+  // before the row goes: calendar_events cascades away with it, and the Google
+  // event ids live only there — delete after, and the event is stranded
+  try { await google.removeLead(req.params.id); }
+  catch (e) { console.warn(`[calendar] delete failed for lead ${req.params.id}: ${e.message}`); }
   await db.remove('leads', req.params.id);
   res.json({ ok: true });
   notify(req, 'deleted', { id: req.params.id });
@@ -175,10 +183,44 @@ router.post('/:id/updates', async (req, res) => {
 });
 
 // ---- WhatsApp thread (chat view per lead) ----
+// A conversation belongs to a NUMBER, not to a row. A producer books ten
+// weddings and a couple comes back for their anniversary — same person, several
+// records — and the exchange has to be readable from whichever one you happen
+// to have open, without copying a single message into each.
+//
+// So: messages filed against this lead, plus every message on a chat belonging
+// to a number this lead (or one of its contacts) carries.
 router.get('/:id/messages', async (req, res) => {
-  const messages = await db.list('whatsapp_messages', {
-    filters: { lead_id: req.params.id }, orderBy: 'created_at', asc: true,
+  const lead = await db.get('leads', req.params.id);
+  if (!lead) return res.status(404).json({ error: 'ליד לא נמצא' });
+
+  const own = await db.list('whatsapp_messages', {
+    filters: { lead_id: lead.id }, orderBy: 'created_at', asc: true,
   });
+
+  const contacts = await db.list('lead_contacts', { filters: { lead_id: lead.id } });
+  const numbers = [lead.phone1, lead.phone2, ...contacts.map(c => c.phone)];
+  const variants = [...new Set(numbers.flatMap(phoneVariants))];
+
+  const byId = new Map(own.map(m => [m.id, m]));
+  if (variants.length) {
+    // two hops: the number identifies the INCOMING messages, and those name the
+    // chat — which is the only thing that ties our own replies to it, since an
+    // outgoing message has no from_number
+    const incoming = await db.list('whatsapp_messages', { filters: { from_number: variants } });
+    const chats = [...new Set([
+      ...incoming.map(m => m.wa_chat_id),
+      /@/.test(lead.source_ref || '') ? lead.source_ref : null,
+    ].filter(Boolean))];
+    if (chats.length) {
+      for (const m of await db.list('whatsapp_messages', { filters: { wa_chat_id: chats } })) {
+        byId.set(m.id, m);
+      }
+    }
+  }
+
+  const messages = [...byId.values()]
+    .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
   const st = whatsapp.status();
   res.json({ messages, wa: { connected: st.connected, enabled: st.enabled } });
 });
@@ -281,6 +323,20 @@ function notify(req, action, payload) {
   } catch { /* the feed is a convenience; it must never break a write */ }
 }
 
+// Fields a calendar event is made of. Editing anything else — a price, a note —
+// is not worth a round trip to Google on every keystroke's autosave.
+const CAL_FIELDS = ['name', 'event_date', 'event_location', 'sale_status', 'contact_name', 'phone1'];
+const touchesCalendar = (patch) => CAL_FIELDS.some(f => f in (patch || {}));
+
+// Sync after the response, never during it: Google is a third party on the far
+// side of the internet, and a slow or broken calendar must not make saving a
+// lead feel slow or fail.
+function syncCalendar(lead) {
+  Promise.resolve()
+    .then(() => google.syncLead(lead))
+    .catch(e => console.warn(`[calendar] sync failed for lead ${lead?.id}: ${e.message}`));
+}
+
 // Every table that carries a lead_id. Anything left off this list is either
 // destroyed (reminders / calendar_events cascade) or orphaned
 // (whatsapp_messages / voice_notes / form_submissions are set null) whenever a
@@ -312,6 +368,15 @@ router.post('/purge', requireAdmin, async (req, res) => {
     });
   }
   if (!ids.length) return res.json({ deleted: 0, children: {} });
+
+  // Take the Google events down before the mappings cascade away. Only the
+  // leads that actually have one — a LOST pipeline of 5,000 rows has a handful
+  // of calendar entries at most, and this must not become 5,000 API calls.
+  try {
+    const mapped = new Set((await db.list('calendar_events', { columns: 'lead_id' }))
+      .map(m => m.lead_id));
+    for (const id of ids) if (mapped.has(id)) await google.removeLead(id);
+  } catch (e) { console.warn(`[calendar] purge cleanup failed: ${e.message}`); }
 
   // children first, in id batches — a single .in() with thousands of UUIDs
   // makes a URL no proxy will accept
@@ -355,6 +420,12 @@ router.post('/merge', async (req, res) => {
   const err = lostGuard(primary, patch);
   if (err) return res.status(400).json({ error: err });
 
+  // The duplicate's calendar event goes now, before its mapping is moved onto
+  // the primary. Moved, the primary would own two events for the same date on
+  // the same calendar and only ever update one of them.
+  try { await google.removeLead(dup.id); }
+  catch (e) { console.warn(`[calendar] merge cleanup failed: ${e.message}`); }
+
   // Move EVERY child row before the duplicate is deleted (see CHILD_TABLES).
   const moved = {};
   for (const t of CHILD_TABLES) {
@@ -375,6 +446,7 @@ router.post('/merge', async (req, res) => {
   });
   res.json({ lead, moved });
   notify(req, 'bulk', { count: 1, reason: 'merge' });
+  syncCalendar(lead);   // the survivor may have taken the duplicate's date
 });
 
 // ---- absorb a lead into another one as an extra contact ----
@@ -401,6 +473,10 @@ router.post('/:id/absorb', async (req, res) => {
     id_number: source.id_number || null,
     address: source.address || null,
   });
+
+  // its calendar event goes first, for the same reason as in /merge
+  try { await google.removeLead(source.id); }
+  catch (e) { console.warn(`[calendar] absorb cleanup failed: ${e.message}`); }
 
   // Everything the absorbed record accumulated moves across — including its
   // WhatsApp messages, which keep their own wa_chat_id and so stay readable as
@@ -436,6 +512,7 @@ router.post('/:id/absorb', async (req, res) => {
   });
   res.status(201).json({ lead, contact, moved });
   notify(req, 'bulk', { count: 1, reason: 'absorb' });
+  syncCalendar(lead);   // it may have taken the absorbed record's date
 });
 
 // ---- competitors dropdown ----

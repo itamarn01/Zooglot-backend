@@ -9,6 +9,7 @@
 const config = require('../config');
 const db = require('../db');
 const { todayISO } = require('../lib/dates');
+const { phoneKey } = require('../lib/phone');
 
 let sock = null;
 let baileys = null;
@@ -171,6 +172,38 @@ async function resolvePhone(m) {
   return null;
 }
 
+// Every lead that already holds this number, in either phone slot.
+//
+// A number the CRM already knows is NOT a new customer. It used to be: the
+// lookup only matched leads that WhatsApp itself had created (source_ref), so a
+// couple typed in by hand who then sent a message got a second, empty record —
+// named after whatever they call themselves in WhatsApp.
+//
+// The list is ordered by how likely this is the conversation you mean: an open
+// lead over a closed one, and the most recently touched first. A producer or a
+// returning customer legitimately has several, which is why this returns all of
+// them rather than picking one.
+async function leadsWithPhone(phone) {
+  const key = phoneKey(phone);
+  if (!key) return [];
+  const rows = await db.list('leads', {
+    columns: 'id,name,phone1,phone2,sale_status,updated_at,source,source_ref',
+  });
+  const rank = { open: 0, win: 1, lost: 2 };
+  return rows
+    .filter(l => phoneKey(l.phone1) === key || phoneKey(l.phone2) === key)
+    .sort((a, b) => (rank[a.sale_status] ?? 3) - (rank[b.sale_status] ?? 3)
+      || String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+}
+
+// The lead a message belongs to: the thread it was already on, else any lead
+// carrying that number, else nothing (the caller decides whether to create one).
+async function findLead(remoteJid, phone) {
+  const byThread = (await db.list('leads', { filters: { source_ref: remoteJid } }))[0];
+  if (byThread) return byThread;
+  return (await leadsWithPhone(phone))[0] || null;
+}
+
 async function handleIncoming(m) {
   const remoteJid = m.key?.remoteJid || '';
   if (!m.message) return;
@@ -196,7 +229,7 @@ async function handleIncoming(m) {
   // only onto a conversation we already track (don't spawn leads from the band's
   // own outgoing/personal chats).
   if (fromMe) {
-    const lead = (await db.list('leads', { filters: { source: 'whatsapp', source_ref: remoteJid } }))[0];
+    const lead = await findLead(remoteJid, pnFromJid(remoteJid) || remoteJid.replace(/@.*$/, ''));
     if (!lead) return;
     try {
       await db.insert('whatsapp_messages', {
@@ -215,10 +248,13 @@ async function handleIncoming(m) {
   const fromNumber = phone || remoteJid.replace(/@.*$/, '');
   const pushName = m.pushName || null;
 
-  // create/attach the lead FIRST so a downstream write failure can't lose it
+  // Attach to an existing record before considering a new one, and NEVER touch
+  // its name: the CRM's name is the one the team chose ("דנה ואיתי"), while
+  // WhatsApp's is whatever the sender set on their own profile. A message is
+  // not new information about who someone is.
   let lead;
   try {
-    lead = (await db.list('leads', { filters: { source: 'whatsapp', source_ref: remoteJid } }))[0];
+    lead = await findLead(remoteJid, localPhone || fromNumber);
     if (!lead) {
       lead = await db.insert('leads', {
         name: pushName || localPhone || 'לקוח וואטסאפ',
@@ -232,9 +268,18 @@ async function handleIncoming(m) {
         first_contact_date: todayISO(),
       });
       console.log(`[whatsapp] NEW lead ${lead.id} from ${fromNumber} (${pushName || '—'})`);
-    } else if (!lead.phone1 && localPhone) {
-      // backfill the phone once we can resolve it
-      try { await db.update('leads', lead.id, { phone1: localPhone }); lead.phone1 = localPhone; } catch { /* non-critical */ }
+    } else {
+      // Fill in only what is missing. The phone lets the board group this lead
+      // with the others on the same number; source_ref lets a reply go back to
+      // this thread. Neither overwrites an answer the team already gave.
+      const patch = {};
+      if (!lead.phone1 && localPhone) patch.phone1 = localPhone;
+      if (!lead.source_ref) patch.source_ref = remoteJid;
+      if (Object.keys(patch).length) {
+        try { Object.assign(lead, await db.update('leads', lead.id, patch)); }
+        catch { /* non-critical */ }
+      }
+      console.log(`[whatsapp] in -> existing lead ${lead.id} (${lead.name})`);
     }
   } catch (e) {
     console.warn('[whatsapp] lead upsert failed:', e.message);
