@@ -42,11 +42,43 @@ router.use(requireAuth);
 
 router.get('/status', async (req, res) => {
   const link = await db.getBy('calendar_links', 'user_id', req.user.id);
+  const links = await db.list('calendar_links', {});
   res.json({
     configured: config.google.enabled,
     connected: !!link,
     google_email: link?.google_email || null,
+    calendar_id: link?.calendar_id || 'primary',
+    // The exact string this server sends to Google. "redirect_uri_mismatch"
+    // never says what it received, so the only way to fix it is to compare the
+    // two strings — which means being able to see ours.
+    redirect_uri: config.google.redirectUri,
+    // events go to every connected account; worth showing, because two people
+    // connecting the same shared calendar would write it twice
+    connections: links.map(l => ({ google_email: l.google_email, calendar_id: l.calendar_id })),
   });
+});
+
+// The calendars this account can write to. A band usually wants one shared
+// calendar (the one everybody is already subscribed to), not each member's
+// personal one — so the target has to be choosable.
+router.get('/calendars', async (req, res) => {
+  try {
+    res.json({ calendars: await google.listCalendars(req.user.id) });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// Choose which calendar this connection writes to. Existing events are moved:
+// leaving them on the old calendar would double-book the band against itself.
+router.patch('/calendar-id', async (req, res) => {
+  const calendarId = (req.body?.calendar_id || '').trim();
+  if (!calendarId) return res.status(400).json({ error: 'יש לבחור יומן' });
+  try {
+    res.json(await google.setCalendar(req.user.id, calendarId));
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
 });
 
 router.get('/connect', (req, res) => {

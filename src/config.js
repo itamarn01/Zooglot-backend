@@ -2,6 +2,18 @@ require('dotenv').config();
 
 const filled = (v) => Boolean(v && v !== '...' && v.trim() !== '');
 
+// A URL pasted into a dashboard picks up stray whitespace and trailing slashes.
+// Harmless everywhere except OAuth, where the string is compared exactly.
+const cleanUrl = (v) => String(v || '').trim().replace(/\/+$/, '');
+
+// This deployment's own public address. APP_URL if it was set, otherwise the
+// host the platform already knows it is serving — a localhost fallback in
+// production is how a redirect URI ends up pointing somewhere unreachable.
+const publicBase = () => cleanUrl(process.env.APP_URL)
+  || (filled(process.env.RAILWAY_PUBLIC_DOMAIN) ? `https://${cleanUrl(process.env.RAILWAY_PUBLIC_DOMAIN)}` : '')
+  || (filled(process.env.RENDER_EXTERNAL_URL) ? cleanUrl(process.env.RENDER_EXTERNAL_URL) : '')
+  || `http://localhost:${process.env.PORT || 4000}`;
+
 const config = {
   port: Number(process.env.PORT || 4000),
   // appUrl: this backend's own address — only correct for API/webhook links.
@@ -56,8 +68,19 @@ const config = {
   google: {
     clientId: process.env.GOOGLE_CLIENT_ID,
     clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-    redirectUri: process.env.GOOGLE_REDIRECT_URI ||
-      `http://localhost:${process.env.PORT || 4000}/api/calendar/oauth/callback`,
+    // Google compares this string byte for byte with the one registered in the
+    // Console, and says only "redirect_uri_mismatch" when it differs — never
+    // what it received. Two things used to produce that in production:
+    //
+    //   1. the old fallback was localhost:$PORT, and Railway sets PORT itself,
+    //      so an unset GOOGLE_REDIRECT_URI silently became a port nobody has
+    //      registered. Fall back to the deployment's own public domain instead.
+    //   2. a trailing slash or a stray space pasted into the dashboard.
+    //
+    // /api/calendar/status reports the value actually being sent, so the fix is
+    // to compare two strings rather than to guess.
+    redirectUri: cleanUrl(process.env.GOOGLE_REDIRECT_URI
+      || `${publicBase()}/api/calendar/oauth/callback`),
     enabled: filled(process.env.GOOGLE_CLIENT_ID) && filled(process.env.GOOGLE_CLIENT_SECRET),
   },
   whatsapp: {

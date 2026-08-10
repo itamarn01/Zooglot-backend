@@ -124,6 +124,53 @@ async function pushLead(userId, lead) {
   return ev;
 }
 
+// Calendars this connection may write to. `reader` calendars are filtered out:
+// offering one only produces a permission error at the first event.
+async function listCalendars(userId) {
+  const link = await db.getBy('calendar_links', 'user_id', userId);
+  if (!link) throw new Error('היומן אינו מחובר');
+  const token = await accessToken(link.google_refresh_token);
+  const rsp = await fetch(`${CAL}/users/me/calendarList?minAccessRole=writer&maxResults=250`,
+    { headers: { Authorization: `Bearer ${token}` } });
+  if (!rsp.ok) throw new Error(`calendar list failed: ${await rsp.text()}`);
+  const data = await rsp.json();
+  return (data.items || []).map(c => ({
+    id: c.id,
+    summary: c.summaryOverride || c.summary,
+    primary: !!c.primary,
+    access: c.accessRole,
+    selected: c.id === link.calendar_id,
+  }));
+}
+
+// Point this connection at a different calendar, taking the events with it.
+// Left behind, the old calendar keeps showing dates the band no longer has
+// there — and the CRM would stop being able to update them.
+async function setCalendar(userId, calendarId) {
+  const link = await db.getBy('calendar_links', 'user_id', userId);
+  if (!link) throw new Error('היומן אינו מחובר');
+  if (link.calendar_id === calendarId) return { calendar_id: calendarId, moved: 0 };
+
+  const token = await accessToken(link.google_refresh_token);
+  const stale = await db.list('calendar_events', { filters: { calendar_id: link.calendar_id } });
+  for (const m of stale) {
+    try { await dropEvent(m, token); }
+    catch (e) { console.warn(`[calendar] could not clear ${m.google_event_id}: ${e.message}`); }
+  }
+  await db.update('calendar_links', link.id, { calendar_id: calendarId });
+
+  // re-create them on the new calendar, so the switch is complete rather than
+  // something the user has to remember to follow with a manual sync
+  const leads = await db.list('leads', { filters: { sale_status: ['open', 'win'] } });
+  let moved = 0;
+  for (const lead of leads) {
+    if (!lead.event_date) continue;
+    try { await pushLead(userId, lead); moved++; }
+    catch (e) { console.warn(`[calendar] move failed for lead ${lead.id}: ${e.message}`); }
+  }
+  return { calendar_id: calendarId, moved };
+}
+
 // Remove a lead's event from one calendar (and forget the mapping).
 async function dropEvent(mapping, token) {
   const rsp = await fetch(
@@ -223,4 +270,5 @@ async function pull(userId) {
 
 module.exports = {
   authUrl, exchangeCode, pushLead, pull, syncLead, removeLead, belongsOnCalendar,
+  listCalendars, setCalendar,
 };
