@@ -400,41 +400,66 @@ router.post('/updates', async (req, res) => {
   if (!Array.isArray(rows) || !rows.length) return res.status(400).json({ error: 'אין שורות לייבוא' });
   if (!mapping.match || !mapping.content) return res.status(400).json({ error: 'יש למפות עמודת זיהוי ליד ועמודת תוכן העדכון' });
 
+  // Why this was so much slower than importing leads, which had already been
+  // fixed: it did everything one row at a time.
+  //   - ONE INSERT PER UPDATE — 2,266 updates were 2,266 sequential round trips
+  //     to the database. Leads go in batches of 500: 5 round trips.
+  //   - a linear search of every lead for every update — 2,266 × 5,000+ string
+  //     normalisations just to find each row's lead.
+  //   - every column of every lead fetched, when only the id and the one field
+  //     being matched on are needed.
+  // Now: lookups are built once as Maps, and inserts go in batches — with the
+  // same row-by-row retry as leads, so a bad row is still named precisely.
   const profiles = await db.list('profiles', {});
-  const profileByName = (raw) => {
-    const s = norm(raw);
-    return profiles.find(p => norm(p.full_name) === s || norm(p.email).split('@')[0] === s) || null;
-  };
-  const leads = await db.list('leads', {});
-  const leadBy = (val) => {
-    const s = norm(val);
-    if (!s) return null;
-    return leads.find(l => norm(l[match_field]) === s) || null;
-  };
+  const profileBy = new Map();
+  for (const p of profiles) {
+    if (p.full_name) profileBy.set(norm(p.full_name), p);
+    const handle = p.email ? norm(p.email).split('@')[0] : '';
+    if (handle && !profileBy.has(handle)) profileBy.set(handle, p);   // a name match wins
+  }
+  const field = match_field === 'source_ref' ? 'source_ref' : 'name';
+  const leadBy = new Map();
+  for (const l of await db.list('leads', { columns: `id,${field}` })) {
+    const k = norm(l[field]);
+    // first one wins — the same rule the old linear find() applied
+    if (k && !leadBy.has(k)) leadBy.set(k, l);
+  }
 
   let imported = 0, unmatched = 0, empty = 0, failed = 0;
   const missing = new Set();
   const errors = [];
+  const pending = [];            // { i, rec }
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     const content = String(row[mapping.content] ?? '').trim();
     if (!content) { empty++; continue; }
-    const lead = leadBy(row[mapping.match]);
+    const lead = leadBy.get(norm(row[mapping.match]));
     if (!lead) { unmatched++; missing.add(String(row[mapping.match] ?? '').trim()); continue; }
-    const author = mapping.author ? profileByName(row[mapping.author]) : null;
+    const author = mapping.author ? profileBy.get(norm(row[mapping.author])) : null;
     const createdAt = mapping.date ? toDateStr(row[mapping.date]) : null;
+    pending.push({ i, rec: {
+      lead_id: lead.id,
+      author_id: author ? author.id : null,
+      kind: 'note',
+      body: content,
+      ...(createdAt ? { created_at: new Date(createdAt).toISOString() } : {}),
+    } });
+  }
+
+  const BATCH = 500;
+  for (let s = 0; s < pending.length; s += BATCH) {
+    const slice = pending.slice(s, s + BATCH);
     try {
-      await db.insert('lead_updates', {
-        lead_id: lead.id,
-        author_id: author ? author.id : null,
-        kind: 'note',
-        body: content,
-        ...(createdAt ? { created_at: new Date(createdAt).toISOString() } : {}),
-      });
-      imported++;
-    } catch (e) {
-      failed++;
-      if (errors.length < 20) errors.push({ row: i + 1, reason: e.message || 'שגיאה לא ידועה' });
+      imported += (await db.insertMany('lead_updates', slice.map(p => p.rec))).length;
+    } catch {
+      // a batch-level error cannot say WHICH row — find it one by one
+      for (const { i, rec } of slice) {
+        try { await db.insert('lead_updates', rec); imported++; }
+        catch (e) {
+          failed++;
+          if (errors.length < 20) errors.push({ row: i + 1, reason: e.message || 'שגיאה לא ידועה' });
+        }
+      }
     }
   }
   res.json({ imported, unmatched, empty, failed, total: rows.length, missing: [...missing].slice(0, 20), errors });
