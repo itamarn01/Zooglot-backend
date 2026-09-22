@@ -144,6 +144,13 @@ function toDateStr(v) {
   // already ISO-ish — take the digits as written; they are already a day
   const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
   if (iso) return `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
+  // typed as text, the Israeli way round: day first — 21/12/2026, 21.12.26
+  const dmy = s.match(/^(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{2}|\d{4})$/);
+  if (dmy) {
+    const [, d, m, y] = dmy.map(Number);
+    const year = y < 100 ? 2000 + y : y;
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) return ymd(year, m, d);
+  }
   const d = new Date(s);
   return isNaN(d) ? null : dayOf(d);
 }
@@ -202,17 +209,36 @@ function coerce(key, raw, profileByName) {
   }
 }
 
+// Excel stores a date as a serial day number (46377 = 21/12/2026). Letting
+// SheetJS turn it into a JS Date is where days went missing: it anchors the
+// count at local midnight on 30/12/1899, and Israel's clock offset in 1899
+// (local mean time, +2:20:40) is not today's — so on an Israel-time machine
+// 21/12/2026 came out as 20/12 at 23:59:20. The day number is already the
+// answer; turn it into yyyy-mm-dd arithmetically, with no clock involved.
+function excelDays(ws, date1904) {
+  for (const [addr, c] of Object.entries(ws)) {
+    if (addr[0] === '!' || !c || c.t !== 'n' || !c.z || !XLSX.SSF.is_date(c.z)) continue;
+    const p = XLSX.SSF.parse_date_code(c.v, { date1904 });
+    if (!p || !p.y) continue;
+    c.t = 's';
+    c.v = ymd(p.y, p.m, p.d);
+    delete c.w;
+  }
+}
+
 // ---- parse an uploaded workbook into columns + rows ----
 router.post('/parse', upload.single('file'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'לא התקבל קובץ' });
   let wb;
   try {
-    wb = XLSX.read(req.file.buffer, { type: 'buffer', cellDates: true });
+    // no cellDates, and raw text for CSV: see excelDays below
+    wb = XLSX.read(req.file.buffer, { type: 'buffer', raw: true, cellNF: true });
   } catch {
     return res.status(400).json({ error: 'קובץ לא תקין — יש להעלות קובץ Excel או CSV' });
   }
   const sheetName = wb.SheetNames[0];
   const ws = wb.Sheets[sheetName];
+  excelDays(ws, !!wb.Workbook?.WBProps?.date1904);
   const matrix = XLSX.utils.sheet_to_json(ws, { header: 1, blankrows: false, defval: '' });
   if (!matrix.length) return res.status(400).json({ error: 'הגיליון ריק' });
 
@@ -470,3 +496,4 @@ module.exports = router;
 // same calendar day is not something to verify by importing and eyeballing
 module.exports.__toDateStr = toDateStr;
 module.exports.__dayOf = dayOf;
+module.exports.__excelDays = excelDays;
