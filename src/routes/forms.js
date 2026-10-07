@@ -5,6 +5,9 @@ const { todayISO } = require('../lib/dates');
 const config = require('../config');
 const { requireAuth } = require('../middleware/auth');
 const { countryFromTimezone, parseUserAgent } = require('../lib/visitor');
+const { phoneKey } = require('../lib/phone');
+const { broadcast } = require('../lib/events');
+const google = require('../services/google');
 
 // Fields the form builder can bind to (columns of מעקב זוגות).
 //
@@ -56,6 +59,40 @@ async function createLeadFromPayload(payload, source, sourceRef) {
     if (payload[f.key] !== undefined && payload[f.key] !== '') known[f.key] = payload[f.key];
   }
   const notes = known.notes; delete known.notes;
+  const extras = Object.entries(payload)
+    .filter(([k]) => !BINDABLE_FIELDS.some(f => f.key === k))
+    .map(([k, v]) => `${k}: ${v}`).join('\n');
+  const bodyParts = [notes && `הערות הלקוח: ${notes}`, extras && `שדות נוספים:\n${extras}`].filter(Boolean);
+
+  // A couple the team already typed in by hand (or that WhatsApp created) who
+  // then fills the form is the SAME couple, not a new lead. The form is their
+  // own, most recent version of the details, so it overwrites what the open
+  // lead holds. Only OPEN leads count: a number sitting on a WIN/LOST lead is a
+  // producer or a parent marrying off another child — a genuinely new event.
+  const existing = await openLeadWithPhone(known.phone1);
+  if (existing) {
+    // source / source_ref stay as they were — source_ref is the WhatsApp thread
+    // a reply goes back to
+    const patch = { ...known, stage: 'לקוח משאלון' };
+    // the number is already on the lead (that's how it matched) — rewriting it
+    // only swaps formatting, or clobbers phone1 when the match was on phone2
+    delete patch.phone1;
+    const lead = await db.update('leads', existing.id, patch);
+    const changed = Object.keys(patch)
+      .filter(f => f !== 'stage' && String(existing[f] ?? '') !== String(patch[f]));
+    await db.insert('lead_updates', {
+      lead_id: lead.id, author_id: null, kind: 'system',
+      body: '📨 הלקוח מילא טופס — הפרטים עודכנו בליד הקיים'
+        + (changed.length ? ` (${changed.join(', ')})` : '')
+        + (bodyParts.length ? `\n\n${bodyParts.join('\n\n')}` : ''),
+    });
+    try { broadcast('lead', 'updated', { lead }); } catch { /* convenience only */ }
+    // the form may have brought an event date / location → keep the calendar in step
+    Promise.resolve().then(() => google.syncLead(lead))
+      .catch(e => console.warn(`[calendar] sync failed for lead ${lead.id}: ${e.message}`));
+    return lead;
+  }
+
   const lead = await db.insert('leads', {
     name: known.name || known.contact_name || 'ליד חדש מטופס',
     stage: 'לקוח משאלון',
@@ -67,14 +104,24 @@ async function createLeadFromPayload(payload, source, sourceRef) {
     source,
     source_ref: sourceRef || null,
   });
-  const extras = Object.entries(payload)
-    .filter(([k]) => !BINDABLE_FIELDS.some(f => f.key === k))
-    .map(([k, v]) => `${k}: ${v}`).join('\n');
-  const bodyParts = [notes && `הערות הלקוח: ${notes}`, extras && `שדות נוספים:\n${extras}`].filter(Boolean);
   if (bodyParts.length) {
     await db.insert('lead_updates', { lead_id: lead.id, author_id: null, kind: 'system', body: `📨 ${bodyParts.join('\n\n')}` });
   }
   return lead;
+}
+
+// The most recently touched OPEN lead carrying this number in either phone slot.
+// Compared by phoneKey, so 050-…, 97250… and +972 50 … are the same number.
+async function openLeadWithPhone(phone) {
+  const key = phoneKey(phone);
+  if (!key) return null;
+  const rows = await db.list('leads', {
+    filters: { sale_status: 'open' },
+    columns: 'id,name,contact_name,relation,event_type,event_date,event_location,email,phone1,phone2,hear_about_us,referrer,updated_at',
+  });
+  return rows
+    .filter(l => phoneKey(l.phone1) === key || phoneKey(l.phone2) === key)
+    .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')))[0] || null;
 }
 
 // ---------- authenticated: form builder ----------
