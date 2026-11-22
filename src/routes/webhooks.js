@@ -132,7 +132,8 @@ router.post('/website-lead', async (req, res) => {
     whatsapp.ensureLive().catch(() => {});
   } else {
     try {
-      const jid = /@(s\.whatsapp\.net|lid)$/.test(lead.source_ref || '') ? lead.source_ref : whatsapp.toJid(fields.phone1);
+      // a known chat id, else the phone — sendToLead looks the number up on WhatsApp first
+      const jid = /@(s\.whatsapp\.net|lid)$/.test(lead.source_ref || '') ? lead.source_ref : fields.phone1;
       const text = whatsappText(lang, fields);
       const sent = await whatsapp.sendToLead(lead, text, jid);
       wa = 'sent';

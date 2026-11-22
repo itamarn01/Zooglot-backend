@@ -19,6 +19,34 @@ let state = { qr: null, connected: false, me: null, starting: false, error: null
 
 const SESSION_ID = config.whatsapp.sessionId || 'kolot';
 
+// ---- resend support ----
+// When the recipient's phone cannot decrypt a message (typically the first
+// message to someone with no session yet), it sends a retry receipt and Baileys
+// re-encrypts the ORIGINAL message — which it asks us for through getMessage().
+// Without it Baileys logs "message not available" and the recipient is left
+// with "Waiting for this message" for good. Keep what we send (and fall back to
+// the stored thread) so every retry can be answered.
+const SENT = new Map(); // wa message id -> proto message
+const SENT_MAX = 1000;
+function rememberSent(sent) {
+  const id = sent?.key?.id;
+  if (!id || !sent.message) return;
+  SENT.set(id, sent.message);
+  while (SENT.size > SENT_MAX) SENT.delete(SENT.keys().next().value);
+}
+async function getMessageForRetry(key) {
+  const hit = SENT.get(key?.id);
+  if (hit) return hit;
+  try {
+    const row = key?.id ? await db.getBy('whatsapp_messages', 'wa_message_id', key.id) : null;
+    // undefined (not an empty object) on a miss: an empty envelope would be
+    // relayed and burn one of the recipient's limited retries
+    return row?.body ? { conversation: row.body } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function isInstalled() {
   try { require.resolve('@whiskeysockets/baileys'); return true; }
   catch { return false; }
@@ -329,6 +357,7 @@ async function connect() {
     markOnlineOnConnect: false,
     browser: ['Zooglot.DB', 'Chrome', '1.0.0'],
     logger: quietLogger(),
+    getMessage: getMessageForRetry,
   });
 
   sock.ev.on('creds.update', saveCreds);
@@ -436,9 +465,29 @@ function toJid(phone) {
   return `${intl}@s.whatsapp.net`;
 }
 
+const isChatId = (ref) => /@(s\.whatsapp\.net|lid)$/.test(String(ref || ''));
+
+// A number the band has never chatted with: ask WhatsApp for the account behind
+// it first, so we address the JID WhatsApp itself uses (and fail clearly when the
+// number is not on WhatsApp at all, instead of sending into the void).
+async function resolveJid(phoneOrJid) {
+  if (isChatId(phoneOrJid)) return phoneOrJid;
+  const jid = toJid(phoneOrJid);
+  try {
+    const [hit] = (await sock.onWhatsApp(jid)) || [];
+    if (hit && !hit.exists) throw new Error('המספר אינו רשום בוואטסאפ');
+    return hit?.jid || jid;
+  } catch (e) {
+    if (/אינו רשום/.test(e.message)) throw e;
+    return jid; // lookup failed (rate limit / network) — the plain JID still works for most numbers
+  }
+}
+
 async function sendToNumber(phone, text) {
   if (!sock || !state.connected) throw new Error('וואטסאפ אינו מחובר — יש לחבר מ"הגדרות"');
-  return sock.sendMessage(toJid(phone), { text });
+  const sent = await sock.sendMessage(await resolveJid(phone), { text });
+  rememberSent(sent);
+  return sent;
 }
 
 // send to a lead: reply straight to the stored WhatsApp chat id (works for both
@@ -453,14 +502,15 @@ async function sendToNumber(phone, text) {
 // Instagram a sender id — treating those as a phone number turned their digits
 // into a random recipient. Use it only when it really is a chat id; otherwise
 // fall back to the lead's phone.
-const isChatId = (ref) => /@(s\.whatsapp\.net|lid)$/.test(String(ref || ''));
 async function sendToLead(lead, text, to = null) {
   if (!sock || !state.connected) throw new Error('וואטסאפ אינו מחובר — יש לחבר מ"הגדרות"');
-  let jid;
-  if (to) jid = isChatId(to) ? to : toJid(to);
-  else if (isChatId(lead.source_ref)) jid = lead.source_ref;
-  else jid = toJid(lead.phone1);
+  let target;
+  if (to) target = to;
+  else if (isChatId(lead.source_ref)) target = lead.source_ref;
+  else target = lead.phone1;
+  const jid = await resolveJid(target);
   const sent = await sock.sendMessage(jid, { text });
+  rememberSent(sent);
   return { jid, id: sent?.key?.id || null };
 }
 
@@ -482,4 +532,5 @@ const isReady = () => !!sock && state.connected;
 module.exports = {
   start, connect, disconnect, status, ensureLive,
   sendToNumber, sendToLead, toJid, isReady, handleIncoming,
+  _getMessageForRetry: getMessageForRetry, _rememberSent: rememberSent,
 };
