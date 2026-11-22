@@ -4,9 +4,14 @@
 // Accepts flexible JSON: native Zooglot fields, Monday.com webhook payloads,
 // or arbitrary form-field names (mapped heuristically).
 const express = require('express');
+const crypto = require('crypto');
 const db = require('../db');
 const config = require('../config');
 const { createLeadFromPayload } = require('./forms');
+const whatsapp = require('../services/whatsapp');
+const email = require('../services/email');
+const { phoneKey } = require('../lib/phone');
+const { whatsappText, leadEmail, bandEmail } = require('../lib/websiteLead');
 
 const router = express.Router();
 
@@ -71,6 +76,108 @@ router.post('/lead', async (req, res) => {
   }
   const lead = await createLeadFromPayload(payload, 'webhook', req.headers.referer || 'webhook');
   res.status(201).json({ ok: true, lead_id: lead.id });
+});
+
+// ---- kolotband.co.il contact form ----
+// Called server-to-server by the website (never from a browser), with the same
+// WEBHOOK_SECRET in the x-webhook-key header. Unlike /lead it also sends the
+// visitor a WhatsApp confirmation from the band's linked number and emails both
+// sides — so it must never be reachable without the secret, or anyone could
+// make the band's WhatsApp message arbitrary numbers.
+//
+// Body: { lang: 'he'|'en', page, whatsapp_consent, fields: { contact_name,
+//   relation, event_date, event_location, phone1, email, hear_about_us,
+//   referrer, notes } }
+const WEBSITE_FIELDS = ['contact_name', 'relation', 'event_date', 'event_location', 'phone1',
+  'email', 'hear_about_us', 'referrer', 'notes'];
+
+function sameSecret(given) {
+  const a = Buffer.from(String(given || ''));
+  const b = Buffer.from(String(config.webhookSecret || ''));
+  return a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b);
+}
+
+const clean = (v, max) => String(v ?? '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').trim().slice(0, max);
+
+router.post('/website-lead', async (req, res) => {
+  if (!sameSecret(req.headers['x-webhook-key'])) return res.status(401).json({ error: 'invalid webhook key' });
+
+  const body = req.body || {};
+  const lang = body.lang === 'en' ? 'en' : 'he';
+  const page = clean(body.page, 200);
+  const fields = {};
+  for (const k of WEBSITE_FIELDS) {
+    const v = clean(body.fields?.[k], k === 'notes' ? 2000 : 200);
+    if (v) fields[k] = v;
+  }
+  if (fields.event_date && !/^\d{4}-\d{2}-\d{2}$/.test(fields.event_date)) delete fields.event_date;
+  if (fields.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fields.email)) delete fields.email;
+  if (!phoneKey(fields.phone1)) return res.status(400).json({ error: 'phone is required' });
+
+  // 1) the lead — same create-or-update rules as the Zooglot forms (an open lead
+  //    with this number is updated rather than duplicated). source_ref stays empty
+  //    until we have the WhatsApp chat id: replies from the board are sent to it.
+  const lead = await createLeadFromPayload(fields, 'form', null);
+  await db.insert('lead_updates', {
+    lead_id: lead.id, author_id: null, kind: 'system',
+    body: `🌐 ליד מהאתר kolotband.co.il${page ? ` (${page})` : ''} · ${lang === 'en' ? 'אנגלית' : 'עברית'}`,
+  }).catch(() => {});
+
+  // 2) WhatsApp confirmation (only if the visitor agreed, and the band phone is linked)
+  let wa = 'skipped';
+  if (body.whatsapp_consent === false) {
+    wa = 'declined';
+  } else if (!whatsapp.isReady()) {
+    wa = 'not-connected';
+    whatsapp.ensureLive().catch(() => {});
+  } else {
+    try {
+      const jid = /@(s\.whatsapp\.net|lid)$/.test(lead.source_ref || '') ? lead.source_ref : whatsapp.toJid(fields.phone1);
+      const text = whatsappText(lang, fields);
+      const sent = await whatsapp.sendToLead(lead, text, jid);
+      wa = 'sent';
+      // Baileys echoes our own send back (fromMe) — insert with its id so the echo dedupes
+      const waId = sent?.id || null;
+      const dup = waId ? await db.getBy('whatsapp_messages', 'wa_message_id', waId).catch(() => null) : null;
+      if (!dup) {
+        await db.insert('whatsapp_messages', {
+          wa_chat_id: sent?.jid || jid, wa_message_id: waId,
+          from_number: null, from_name: 'אתר kolotband.co.il',
+          body: text, lead_id: lead.id, direction: 'out',
+        }).catch(() => {});
+      }
+      if (!lead.source_ref) await db.update('leads', lead.id, { source_ref: sent?.jid || jid }).catch(() => {});
+    } catch (e) {
+      wa = 'failed';
+      console.warn(`[website-lead] whatsapp to lead ${lead.id} failed: ${e.message}`);
+    }
+  }
+  if (wa !== 'sent') {
+    const why = { declined: 'הלקוח ביקש לא לקבל וואטסאפ', 'not-connected': 'וואטסאפ אינו מחובר', failed: 'השליחה נכשלה', skipped: '' }[wa];
+    await db.insert('lead_updates', {
+      lead_id: lead.id, author_id: null, kind: 'system',
+      body: `ℹ️ לא נשלחה הודעת וואטסאפ אוטומטית${why ? ` — ${why}` : ''}`,
+    }).catch(() => {});
+  }
+
+  // 3) emails — best effort, the lead is already safe
+  const mail = { lead: 'skipped', band: 'skipped' };
+  const waLabel = { sent: 'נשלח ✅', declined: 'הלקוח ביקש לא לקבל', 'not-connected': 'לא נשלח — וואטסאפ לא מחובר', failed: 'נכשל', skipped: '—' }[wa];
+  await Promise.all([
+    fields.email && (async () => {
+      try { const m = leadEmail(lang, fields); await email.send(fields.email, m.subject, m.html); mail.lead = 'sent'; }
+      catch (e) { mail.lead = 'failed'; console.warn(`[website-lead] lead email failed: ${e.message}`); }
+    })(),
+    (async () => {
+      try {
+        const m = bandEmail(fields, { lang, page, whatsapp: waLabel });
+        await email.send(process.env.WEBSITE_LEAD_NOTIFY_EMAIL || 'kolotmusic@gmail.com', m.subject, m.html);
+        mail.band = 'sent';
+      } catch (e) { mail.band = 'failed'; console.warn(`[website-lead] band email failed: ${e.message}`); }
+    })(),
+  ].filter(Boolean));
+
+  res.status(201).json({ ok: true, lead_id: lead.id, whatsapp: wa, email: mail });
 });
 
 module.exports = router;
