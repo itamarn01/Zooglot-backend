@@ -447,10 +447,19 @@ async function sendToNumber(phone, text) {
 // `to` overrides the lead's own chat: a lead can hold several conversations
 // once other people (the groom, a parent) have been absorbed into it as
 // contacts, and the reply has to go back to the thread being read.
+//
+// source_ref is only a chat id for leads WhatsApp itself created. For leads from
+// a Zooglot form it holds the form slug, from an import a Monday item id, from
+// Instagram a sender id — treating those as a phone number turned their digits
+// into a random recipient. Use it only when it really is a chat id; otherwise
+// fall back to the lead's phone.
+const isChatId = (ref) => /@(s\.whatsapp\.net|lid)$/.test(String(ref || ''));
 async function sendToLead(lead, text, to = null) {
   if (!sock || !state.connected) throw new Error('וואטסאפ אינו מחובר — יש לחבר מ"הגדרות"');
-  const ref = to || lead.source_ref || '';
-  const jid = /@(s\.whatsapp\.net|lid)$/.test(ref) ? ref : toJid(ref || lead.phone1);
+  let jid;
+  if (to) jid = isChatId(to) ? to : toJid(to);
+  else if (isChatId(lead.source_ref)) jid = lead.source_ref;
+  else jid = toJid(lead.phone1);
   const sent = await sock.sendMessage(jid, { text });
   return { jid, id: sent?.key?.id || null };
 }
