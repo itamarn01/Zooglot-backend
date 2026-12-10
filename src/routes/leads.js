@@ -66,11 +66,36 @@ async function attachChildren(leads) {
 }
 
 // ---- list / read ----
+// The board is the heaviest read in the app: every lead with every column,
+// plus every contact. It was re-read from Supabase each time anyone opened the
+// leads or contracts tab. Keep the last result in memory (Railway runs one
+// instance) and drop it on any write to the tables it is built from, so an
+// edit still shows on the next load. The TTL only covers edits made outside
+// this server, e.g. in the Supabase dashboard.
+const BOARD_TTL_MS = 5 * 60 * 1000;
+const BOARD_TABLES = new Set(['leads', 'lead_contacts', 'lead_updates']);
+const boardCache = new Map(); // status filter -> { at, leads }
+let boardVersion = 0;
+if (typeof db.onWrite === 'function') {
+  db.onWrite((name) => {
+    if (BOARD_TABLES.has(name)) { boardVersion++; boardCache.clear(); }
+  });
+}
+
 router.get('/', async (req, res) => {
   const filters = {};
   if (req.query.status) filters.sale_status = req.query.status;
-  const leads = await db.list('leads', { filters, orderBy: 'created_at', asc: false });
-  res.json({ leads: await attachChildren(leads) });
+  const key = req.query.status || '';
+  const hit = boardCache.get(key);
+  if (hit && Date.now() - hit.at < BOARD_TTL_MS) return res.json({ leads: hit.leads });
+
+  const version = boardVersion;
+  const leads = await attachChildren(
+    await db.list('leads', { filters, orderBy: 'created_at', asc: false }));
+  // a write that landed while this was loading makes the result stale: serve
+  // it, but don't keep it
+  if (version === boardVersion) boardCache.set(key, { at: Date.now(), leads });
+  res.json({ leads });
 });
 
 router.get('/:id', async (req, res) => {
@@ -166,7 +191,7 @@ router.get('/:id/updates', async (req, res) => {
   const updates = await db.list('lead_updates', {
     filters: { lead_id: req.params.id }, orderBy: 'created_at', asc: false,
   });
-  const profiles = await db.list('profiles', {});
+  const profiles = await db.list('profiles', { columns: 'id,full_name,email' });
   const names = Object.fromEntries(profiles.map(p => [p.id, p.full_name || p.email]));
   res.json({ updates: updates.map(u => ({ ...u, author_name: names[u.author_id] || 'מערכת' })) });
 });
@@ -266,7 +291,7 @@ router.get('/:id/reminders', async (req, res) => {
   const reminders = await db.list('reminders', {
     filters: { lead_id: req.params.id }, orderBy: 'remind_at', asc: true,
   });
-  const profiles = await db.list('profiles', {});
+  const profiles = await db.list('profiles', { columns: 'id,full_name,email' });
   const names = Object.fromEntries(profiles.map(p => [p.id, p.full_name || p.email]));
   res.json({
     reminders: reminders.map(r => ({ ...r, recipient_name: names[r.recipient_id] || null })),

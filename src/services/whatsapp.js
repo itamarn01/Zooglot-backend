@@ -58,23 +58,86 @@ async function loadBaileys() {
 }
 
 // ---- DB-backed auth store (survives Railway's ephemeral filesystem) ----
+//
+// Egress matters here more than anywhere else in the app. Baileys updates its
+// keys on almost every message (group traffic included), and the whole auth
+// state lives in ONE text blob that only grows. Saving used to read the full
+// row back before each write and then have the update return it again, so
+// every key change downloaded the blob twice — that alone was enough to push
+// the Supabase org past the free plan's egress. Now:
+//   - the row id is remembered after the first lookup (which asks for the id only)
+//   - the update does not return the row
+//   - saves are coalesced, so a burst of key changes is one write
+const SAVE_DEBOUNCE_MS = 1500;
+let sessionRowId = null;
+let pendingBlob = null;   // () => string, built lazily at write time
+let saveTimer = null;
+let saving = null;        // promise of the write in flight
+
 async function loadSessionRow() {
-  const rows = await db.list('whatsapp_sessions', { filters: { session_id: SESSION_ID } });
-  return rows[0] || null;
+  const rows = await db.list('whatsapp_sessions', { filters: { session_id: SESSION_ID }, limit: 1 });
+  const row = rows[0] || null;
+  sessionRowId = row?.id || null;
+  return row;
 }
-async function saveSessionBlob(blob) {
-  const row = await loadSessionRow();
-  if (row) await db.update('whatsapp_sessions', row.id, { data: blob });
-  else await db.insert('whatsapp_sessions', { session_id: SESSION_ID, data: blob });
+async function sessionRowIdOrNull() {
+  if (sessionRowId) return sessionRowId;
+  const rows = await db.list('whatsapp_sessions', {
+    columns: 'id', filters: { session_id: SESSION_ID }, limit: 1,
+  });
+  sessionRowId = rows[0]?.id || null;
+  return sessionRowId;
+}
+async function writeSessionBlob(blob) {
+  const id = await sessionRowIdOrNull();
+  if (id) {
+    await db.update('whatsapp_sessions', id, { data: blob, updated_at: new Date().toISOString() },
+      { returning: false });
+  } else {
+    const row = await db.insert('whatsapp_sessions', { session_id: SESSION_ID, data: blob });
+    sessionRowId = row?.id || null;
+  }
+}
+async function flushSession() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  if (saving) await saving.catch(() => {});
+  if (!pendingBlob) return;
+  const build = pendingBlob;
+  pendingBlob = null;
+  saving = writeSessionBlob(build())
+    .catch(e => {
+      console.warn('[whatsapp] session save failed:', e.message);
+      if (!pendingBlob) pendingBlob = build; // retry on the next save
+    })
+    .finally(() => { saving = null; });
+  await saving;
+}
+function scheduleSessionSave(build) {
+  pendingBlob = build;
+  if (!saveTimer) saveTimer = setTimeout(() => { flushSession(); }, SAVE_DEBOUNCE_MS);
 }
 async function clearSession() {
-  const row = await loadSessionRow();
-  if (row) await db.remove('whatsapp_sessions', row.id);
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  pendingBlob = null;
+  if (saving) await saving.catch(() => {});
+  const id = await sessionRowIdOrNull();
+  if (id) await db.remove('whatsapp_sessions', id);
+  sessionRowId = null;
+}
+// Railway sends SIGTERM on every redeploy: write any coalesced keys first, or the
+// linked device can lose keys it already told WhatsApp about.
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.once(sig, () => {
+    flushSession().finally(() => process.kill(process.pid, sig));
+  });
 }
 
 // mirrors Baileys' useMultiFileAuthState, but stores the whole state as one blob
 async function useDbAuthState() {
   const { initAuthCreds, BufferJSON, proto } = baileys;
+  await flushSession(); // a reconnect must not load a blob older than the keys it just had
   const row = await loadSessionRow();
   let parsed = null;
   if (row?.data) {
@@ -85,7 +148,10 @@ async function useDbAuthState() {
   }
   const creds = parsed?.creds || initAuthCreds();
   const keys = parsed?.keys || {};
-  const save = () => saveSessionBlob(JSON.stringify({ creds, keys }, BufferJSON.replacer));
+  // Resolves at once: Baileys awaits keys.set inside its message handling, and
+  // holding that up for a network round trip per key change slowed every
+  // message. The write itself is coalesced by scheduleSessionSave.
+  const save = async () => scheduleSessionSave(() => JSON.stringify({ creds, keys }, BufferJSON.replacer));
 
   return {
     saveCreds: save,
@@ -211,12 +277,36 @@ async function resolvePhone(m) {
 // lead over a closed one, and the most recently touched first. A producer or a
 // returning customer legitimately has several, which is why this returns all of
 // them rather than picking one.
+// The phone index is cached in memory and dropped on any write to `leads`
+// (see db.onWrite). Before, every WhatsApp message — including the band's own
+// messages in personal chats — re-downloaded these columns for every lead from
+// Supabase, thousands of rows per message.
+const PHONE_INDEX_COLUMNS = 'id,name,phone1,phone2,sale_status,updated_at,source,source_ref';
+const PHONE_INDEX_TTL_MS = 10 * 60 * 1000; // safety net only; writes invalidate it
+let phoneIndex = null;   // { at, rows }
+let phoneIndexLoad = null;
+if (typeof db.onWrite === 'function') {
+  db.onWrite((name) => { if (name === 'leads') { phoneIndex = null; phoneIndexLoad = null; } });
+}
+async function leadPhoneRows() {
+  if (phoneIndex && Date.now() - phoneIndex.at < PHONE_INDEX_TTL_MS) return phoneIndex.rows;
+  if (!phoneIndexLoad) {
+    const load = db.list('leads', { columns: PHONE_INDEX_COLUMNS })
+      .then((rows) => {
+        // a write that landed while this was loading already cleared phoneIndexLoad
+        if (phoneIndexLoad === load) phoneIndex = { at: Date.now(), rows };
+        return rows;
+      })
+      .finally(() => { if (phoneIndexLoad === load) phoneIndexLoad = null; });
+    phoneIndexLoad = load;
+  }
+  return phoneIndexLoad;
+}
+
 async function leadsWithPhone(phone) {
   const key = phoneKey(phone);
   if (!key) return [];
-  const rows = await db.list('leads', {
-    columns: 'id,name,phone1,phone2,sale_status,updated_at,source,source_ref',
-  });
+  const rows = await leadPhoneRows();
   const rank = { open: 0, win: 1, lost: 2 };
   return rows
     .filter(l => phoneKey(l.phone1) === key || phoneKey(l.phone2) === key)
@@ -432,8 +522,9 @@ function status() {
 async function ensureLive() {
   if (!config.whatsapp.enabled || !isInstalled()) return;
   if (sock || state.starting) return;
-  const row = await loadSessionRow().catch(() => null);
-  if (!row) return; // never linked → needs a QR scan, don't auto-start
+  // id only: this runs on routine status checks, and the blob is large
+  const id = await sessionRowIdOrNull().catch(() => null);
+  if (!id) return; // never linked → needs a QR scan, don't auto-start
   connect().catch(e => console.warn('[whatsapp] ensureLive failed:', e.message));
 }
 
@@ -448,8 +539,8 @@ async function start() {
     console.warn('[whatsapp] @whiskeysockets/baileys not installed — run: npm i');
     return;
   }
-  const row = await loadSessionRow().catch(() => null);
-  if (row) {
+  const id = await sessionRowIdOrNull().catch(() => null);
+  if (id) {
     console.log('[whatsapp] restoring saved session…');
     connect().catch(e => console.warn('[whatsapp] restore failed:', e.message));
   } else {

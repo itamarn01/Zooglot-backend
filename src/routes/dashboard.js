@@ -6,8 +6,13 @@ const router = express.Router();
 router.use(requireAuth);
 
 router.get('/', async (req, res) => {
+  // Only the columns the numbers below use. This screen used to pull every
+  // column of every lead, contract and profile (signatures and avatars stored
+  // as images included) from Supabase on each visit.
   const [leads, contracts, profiles] = await Promise.all([
-    db.list('leads', {}), db.list('contracts', {}), db.list('profiles', {}),
+    db.list('leads', { columns: 'id,sale_status,proposed_price,owner_id,created_at,close_date,source,hear_about_us,lost_reason,lost_competitor' }),
+    db.list('contracts', { columns: 'id,lead_id,status,final_price,client_signed_at' }),
+    db.list('profiles', { columns: 'id,full_name,email' }),
   ]);
 
   const by = (arr, key) => arr.reduce((m, x) => {

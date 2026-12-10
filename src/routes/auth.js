@@ -140,6 +140,10 @@ router.post('/reset', async (req, res) => {
 });
 
 // ---- session ----
-router.get('/me', requireAuth, (req, res) => res.json({ user: publicProfile(req.user) }));
+router.get('/me', requireAuth, async (req, res) => {
+  // requireAuth leaves avatar_url out, so read the full profile here
+  const p = (await db.get('profiles', req.user.id)) || req.user;
+  res.json({ user: publicProfile(p) });
+});
 
 module.exports = router;

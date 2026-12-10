@@ -94,8 +94,9 @@ module.exports = {
     return count || 0;
   },
 
-  async get(name, id) {
-    const { data, error } = await client.from(name).select('*').eq('id', id).maybeSingle();
+  // opts.columns narrows the projection, as in list()
+  async get(name, id, opts = {}) {
+    const { data, error } = await client.from(name).select(opts.columns || '*').eq('id', id).maybeSingle();
     throwIf(error);
     return data;
   },
@@ -136,7 +137,15 @@ module.exports = {
     return count || 0;
   },
 
-  async update(name, id, patch) {
+  // opts.returning === false skips sending the updated row back. Supabase bills
+  // every byte it returns as egress, so a write whose result nobody reads (the
+  // WhatsApp session blob, for one) should not download itself again.
+  async update(name, id, patch, opts = {}) {
+    if (opts.returning === false) {
+      const { error } = await client.from(name).update(patch).eq('id', id);
+      throwIf(error);
+      return null;
+    }
     const { data, error } = await client.from(name).update(patch).eq('id', id).select().maybeSingle();
     throwIf(error);
     return data;
